@@ -13,7 +13,6 @@ provider "aws" {
   region = var.aws_region
 }
 
-# 1. IAM Role for Lambda Execution
 resource "aws_iam_role" "producer_lambda_role" {
   name = "${var.project_name}-producer-role"
 
@@ -36,19 +35,11 @@ resource "aws_iam_role_policy_attachment" "lambda_basic_logs" {
   policy_arn = "arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole"
 }
 
-# Optional: Attach VPC execution policy if your Kafka cluster is inside a private VPC (e.g., AWS MSK)
-# resource "aws_iam_role_policy_attachment" "lambda_vpc_access" {
-#   role       = aws_iam_role.producer_lambda_role.name
-#   policy_arn = "arn:aws:iam::aws:policy/service-role/AWSLambdaVPCAccessExecutionRole"
-# }
-
-# 2. CloudWatch Log Group (with 7-day retention to keep costs near zero)
 resource "aws_cloudwatch_log_group" "producer_logs" {
   name              = "/aws/lambda/${var.project_name}-event-generator"
   retention_in_days = 7
 }
 
-# 3. Go Lambda Function (Traffic Event Generator)
 resource "aws_lambda_function" "traffic_event_generator" {
   function_name    = "${var.project_name}-event-generator"
   role             = aws_iam_role.producer_lambda_role.arn
@@ -76,7 +67,6 @@ resource "aws_lambda_function" "traffic_event_generator" {
   ]
 }
 
-# 4. EventBridge Rule (Cron/Rate Scheduler)
 resource "aws_cloudwatch_event_rule" "traffic_generator_schedule" {
   name                = "${var.project_name}-generator-schedule"
   description         = "Triggers the Go Traffic Event Generator Lambda periodically"
