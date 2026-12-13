@@ -1,32 +1,17 @@
-# Dynamic generation — simulated Cluj-Napoca traffic
+# Dynamic generation
 
-Every minute, EventBridge runs a Go Lambda. The Lambda simulates a fleet of cars driving
-on the real Cluj-Napoca road network and publishes one JSON event per car to a
-single-node Kafka broker on EC2.
+Simulated traffic for Cluj-Napoca. Every minute, a Go Lambda moves a fleet of cars along
+the real road network and publishes one event per car to Kafka.
 
 ```mermaid
 flowchart LR
-    HF[Hugging Face road dataset] -->|make dataset| G
-    EB[EventBridge: every minute] --> G[Go Lambda: generate + match to road]
-    G --> K[(Kafka on EC2: cluj-traffic-events)]
-    K --> S[Speed layer: Spark -> Redis]
-    K --> B[Batch layer: Delta Lake]
+    EB[EventBridge<br/>every minute] --> L[Go Lambda<br/>simulate + match to road]
+    L --> K[(Kafka on EC2<br/>cluj-traffic-events)]
 ```
 
-## How the simulation works
+## Event format
 
-- The road network has 7,427 road segments, taken from
-  [victors3136/cluj-napoca-road-network](https://huggingface.co/datasets/victors3136/cluj-napoca-road-network).
-  The dataset is embedded in the Lambda binary.
-- `FLEET_SIZE` cars (default 200) have stable IDs `car_0`, `car_1`, ... Each car drives
-  a 30-minute trip and moves to a connected road segment every minute. After the trip,
-  it starts a new one somewhere else. Positions are calculated from the time alone,
-  so the Lambda keeps no state between runs.
-- Speed starts from the road's free-flow speed and its TomTom speed. It is lowered at rush
-  hour (07–10 and 16–19 local time), varied by ±20%, capped at the speed limit, and set
-  to 0 on closed roads.
-
-## Event format (topic `cluj-traffic-events`, key = `segment_id`)
+Topic `cluj-traffic-events`, message key = `segment_id`, one JSON object per message:
 
 ```json
 {
@@ -45,38 +30,58 @@ flowchart LR
 }
 ```
 
-The speed layer uses `stream_id`, `timestamp` (UTC epoch ms), `latitude`, `longitude`,
-`speed_kmh` (integer) and `segment_id` (the dataset's `edge_id`). The other fields add
-road context. `event_id` is the same if a run is retried, so consumers can use it
-to remove duplicates.
+| Field | Meaning |
+|---|---|
+| `event_id` | Unique per car per minute; repeats if a run is retried, so use it to drop duplicates |
+| `stream_id` | Car ID (`car_0` … `car_199`), stays the same across events |
+| `segment_id` | Road segment, equal to `edge_id` in the road dataset |
+| `timestamp` | Event time, UTC epoch **milliseconds** |
+| `latitude`, `longitude` | Centre of the road segment |
+| `speed_kmh` | Integer speed; 0 on closed roads |
+| `road_name`, `highway` | OSM street name (may be empty) and road type |
+| `length_m`, `free_flow_kmh` | Segment length and normal free-flow speed |
+| `congestion_ratio` | `speed_kmh / free_flow_kmh`, between 0 and 1 |
 
-## Usage
+## How the simulation works
 
-Requires Go, Python 3, Terraform and AWS CLI credentials
-(`aws login --profile cluj-login`). Put `aws_profile = "cluj-terraform"` in
-`terraform/terraform.tfvars`.
+- Roads come from the Hugging Face dataset
+  [victors3136/cluj-napoca-road-network](https://huggingface.co/datasets/victors3136/cluj-napoca-road-network)
+  (7,427 segments). They are built into the Lambda.
+- Each car drives a 30-minute trip, moving to a connected road segment every minute,
+  then starts a new trip elsewhere.
+- Speed is based on the segment's free-flow and TomTom speeds. It is 30% lower at rush
+  hour (07–10, 16–19 local time), varies by ±20%, and never exceeds the speed limit.
+
+## Files
+
+| Path | Purpose |
+|---|---|
+| `producer/traffic.go` | Simulation and event format |
+| `producer/main.go` | Lambda handler: publishes events to Kafka |
+| `prepare_dataset.py` | Downloads the roads into `producer/roads.json` |
+| `terraform/kafka.tf` | EC2 instance running Kafka, with a fixed public IP |
+| `terraform/lambda.tf` | Lambda and its every-minute schedule |
+| `terraform/main.tf` | Settings (`running`, `fleet_size`) and outputs |
+
+## Deploying
+
+Requires Go, Python 3, Terraform and AWS credentials. Put your AWS profile in
+`terraform/terraform.tfvars`, e.g. `aws_profile = "cluj-terraform"`.
 
 ```sh
-make dataset   # download roads into producer/roads.json
-make test
-make deploy    # build the Lambda, then terraform apply
-make stop      # stop the EC2 broker and the schedule (keeps data)
-make deploy    # start again
+make dataset   # once: download the roads
+make test      # run the Go tests
+make deploy    # build and apply; prints kafka_brokers
+make stop      # pause: stops Kafka and the schedule, keeps data
 make destroy   # delete everything
 ```
 
-`terraform output kafka_brokers` prints the broker address (a fixed Elastic IP). The
-speed layer only needs this in its `.env`:
+Logs: `aws logs tail /aws/lambda/cluj-traffic-generator --follow`.
+Each run logs `published=200`.
 
-```dotenv
-KAFKA_BROKERS=<kafka_brokers output>
-KAFKA_TOPIC=cluj-traffic-events
-```
+## Notes
 
-Leave `KAFKA_USERNAME`/`KAFKA_PASSWORD` empty. The broker uses plain TCP on port 9092
-without authentication, and the port is open to the internet. This is fine for a short
-university demo but must not be used for anything real. When the topic does not exist
-yet, Kafka creates it on the first publish (3 partitions, 24 h retention).
-
-The demo costs roughly USD 0.03/hour while running (t3.small + public IP). After
-`make stop`, only the disk and the Elastic IP are billed.
+- Kafka is plain TCP on port 9092 with **no authentication**, open to the internet.
+  This is fine for a short demo only.
+- One broker, 3 partitions, events kept for 24 hours.
+- Cost: about USD 0.03/hour while running. Run `make stop` when not demoing.
