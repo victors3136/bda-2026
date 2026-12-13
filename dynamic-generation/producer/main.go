@@ -2,60 +2,60 @@ package main
 
 import (
 	"context"
-	"fmt"
+	"encoding/json"
 	"log"
 	"os"
 	"strconv"
-
-	"cluj-traffic/internal/pipeline"
+	"strings"
+	"time"
 
 	"github.com/aws/aws-lambda-go/events"
-
 	"github.com/aws/aws-lambda-go/lambda"
 	"github.com/twmb/franz-go/pkg/kgo"
 )
 
-var runtimeCache pipeline.RuntimeCache
+var (
+	network *Network
+	kafka   *kgo.Client
+	topic   = os.Getenv("KAFKA_TOPIC")
+	fleet   = 200
+)
 
-type Response struct {
-	Published int    `json:"published"`
-	Topic     string `json:"topic"`
+// Invoked every minute by EventBridge: publishes one observation per simulated car.
+func handler(ctx context.Context, trigger events.CloudWatchEvent) error {
+	now := trigger.Time
+	if now.IsZero() {
+		now = time.Now()
+	}
+	records := make([]*kgo.Record, 0, fleet)
+	for _, event := range network.Generate(fleet, now.UTC()) {
+		value, err := json.Marshal(event)
+		if err != nil {
+			return err
+		}
+		records = append(records, &kgo.Record{Topic: topic, Key: []byte(event.SegmentID), Value: value})
+	}
+	if err := kafka.ProduceSync(ctx, records...).FirstErr(); err != nil {
+		return err
+	}
+	log.Printf("published=%d topic=%s", len(records), topic)
+	return nil
 }
 
-func HandleRequest(ctx context.Context, trigger events.CloudWatchEvent) (Response, error) {
-	if trigger.ID == "" || trigger.Time.IsZero() {
-		return Response{}, fmt.Errorf("EventBridge id and time are required for reproducible batches")
+func main() {
+	var err error
+	if network, err = LoadNetwork(roadsJSON); err != nil {
+		log.Fatal(err)
 	}
-	app, err := runtimeCache.Get(ctx, true)
+	if n, err := strconv.Atoi(os.Getenv("FLEET_SIZE")); err == nil && n > 0 {
+		fleet = n
+	}
+	kafka, err = kgo.NewClient(
+		kgo.SeedBrokers(strings.Split(os.Getenv("KAFKA_BROKERS"), ",")...),
+		kgo.AllowAutoTopicCreation(),
+	)
 	if err != nil {
-		return Response{}, err
+		log.Fatal(err)
 	}
-	count, err := strconv.Atoi(os.Getenv("EVENTS_PER_INVOCATION"))
-	if err != nil || count < 1 || count > 1000 {
-		return Response{}, fmt.Errorf("EVENTS_PER_INVOCATION must be between 1 and 1000")
-	}
-	topic := os.Getenv("KAFKA_RAW_TOPIC")
-	if topic == "" {
-		return Response{}, fmt.Errorf("KAFKA_RAW_TOPIC is required")
-	}
-	now := trigger.Time.UTC()
-	records := make([]*kgo.Record, 0, count)
-	for i := 0; i < count; i++ {
-		event, err := pipeline.GenerateScheduled(app.Snapshot, now, trigger.ID, i)
-		if err != nil {
-			return Response{}, err
-		}
-		record, err := pipeline.EventRecord(topic, event)
-		if err != nil {
-			return Response{}, err
-		}
-		records = append(records, record)
-	}
-	if err := app.Kafka.ProduceSync(ctx, records...).FirstErr(); err != nil {
-		return Response{}, fmt.Errorf("publish raw events: %w", err)
-	}
-	log.Printf("published=%d topic=%s dataset_revision=%s", count, topic, app.Snapshot.Revision)
-	return Response{Published: count, Topic: topic}, nil
+	lambda.Start(handler)
 }
-
-func main() { lambda.Start(HandleRequest) }

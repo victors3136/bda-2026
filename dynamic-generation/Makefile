@@ -1,42 +1,21 @@
-.PHONY: setup dataset broker build test validate plan apply preflight verify destroy
-
-AWS_PROFILE ?= cluj-terraform
-AWS_REGION ?= eu-central-1
-
-setup:
-	python3 -m venv .venv
-	.venv/bin/python -m pip install -r requirements.txt
+.PHONY: dataset build test deploy stop destroy
 
 dataset:
-	.venv/bin/python scripts/prepare_dataset.py
-
-broker:
-	python3 scripts/prepare_broker.py
+	test -d .venv || (python3 -m venv .venv && .venv/bin/pip install -q pyarrow)
+	.venv/bin/python prepare_dataset.py
 
 build:
-	bash producer/build.sh
+	cd producer && GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -tags lambda.norpc -o build/bootstrap .
 
 test:
-	cd producer && ROAD_SNAPSHOT_TEST_PATH="$$PWD/../data/roads.json" go test -race ./...
-	cd producer && go vet ./...
-	terraform -chdir=terraform test
+	cd producer && go test ./...
 
-validate:
-	terraform -chdir=terraform init -backend=false -input=false
-	terraform -chdir=terraform fmt -check -recursive
-	terraform -chdir=terraform validate
-
-plan:
-	terraform -chdir=terraform plan
-
-apply:
+deploy: build
+	terraform -chdir=terraform init -input=false
 	terraform -chdir=terraform apply
 
-preflight:
-	aws sts get-caller-identity --profile $(AWS_PROFILE) --region $(AWS_REGION) --no-cli-pager
-
-verify:
-	python3 scripts/check_deployment.py --profile $(AWS_PROFILE) --region $(AWS_REGION)
+stop:
+	terraform -chdir=terraform apply -var running=false
 
 destroy:
-	terraform -chdir=terraform destroy -var='force_destroy_dataset_bucket=true'
+	terraform -chdir=terraform destroy

@@ -1,88 +1,77 @@
-data "aws_ssm_parameter" "amazon_linux" {
+data "aws_ssm_parameter" "al2023" {
   name = "/aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64"
 }
 
-locals {
-  broker_artifacts = {
-    kafka = abspath("${path.module}/${var.kafka_archive_path}")
-    java  = abspath("${path.module}/${var.java_archive_path}")
+# Demo only: plain Kafka open to the internet so laptops and the Lambda can reach it.
+resource "aws_security_group" "kafka" {
+  name = "cluj-traffic-kafka"
+  ingress {
+    from_port   = 9092
+    to_port     = 9092
+    protocol    = "tcp"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
+  egress {
+    from_port   = 0
+    to_port     = 0
+    protocol    = "-1"
+    cidr_blocks = ["0.0.0.0/0"]
   }
 }
 
-resource "aws_s3_object" "broker_artifact" {
-  for_each     = local.broker_artifacts
-  bucket       = aws_s3_bucket.dataset.id
-  key          = "broker-artifacts/${each.key}-${filesha256(each.value)}.tar.gz"
-  source       = each.value
-  source_hash  = filesha256(each.value)
-  content_type = "application/gzip"
-  depends_on   = [aws_s3_bucket_versioning.dataset, aws_s3_bucket_server_side_encryption_configuration.dataset]
-}
-
-resource "aws_iam_role" "broker" {
-  name = "${var.project_name}-broker-role"
-  assume_role_policy = jsonencode({
-    Version   = "2012-10-17"
-    Statement = [{ Effect = "Allow", Action = "sts:AssumeRole", Principal = { Service = "ec2.amazonaws.com" } }]
-  })
-}
-
-resource "aws_iam_role_policy" "broker_artifacts" {
-  name = "read-bootstrap-artifacts"
-  role = aws_iam_role.broker.id
-  policy = jsonencode({
-    Version   = "2012-10-17"
-    Statement = [{ Effect = "Allow", Action = ["s3:GetObject"], Resource = [for object in aws_s3_object.broker_artifact : object.arn] }]
-  })
-}
-
-resource "aws_iam_instance_profile" "broker" {
-  name = "${var.project_name}-broker"
-  role = aws_iam_role.broker.name
+# A fixed public IP survives stop/start, so the advertised Kafka address never changes.
+resource "aws_eip" "kafka" {
+  domain = "vpc"
 }
 
 resource "aws_instance" "kafka" {
-  ami                         = nonsensitive(data.aws_ssm_parameter.amazon_linux.value)
-  instance_type               = var.kafka_instance_type
-  subnet_id                   = aws_subnet.private[local.azs[0]].id
-  private_ip                  = local.kafka_private_ip
+  ami                         = nonsensitive(data.aws_ssm_parameter.al2023.value)
+  instance_type               = "t3.small"
   vpc_security_group_ids      = [aws_security_group.kafka.id]
-  associate_public_ip_address = false
-  iam_instance_profile        = aws_iam_instance_profile.broker.name
   user_data_replace_on_change = true
-  user_data = templatefile("${path.module}/templates/kafka-user-data.sh.tftpl", {
-    region       = var.aws_region
-    bucket       = aws_s3_bucket.dataset.id
-    kafka_key    = aws_s3_object.broker_artifact["kafka"].key
-    java_key     = aws_s3_object.broker_artifact["java"].key
-    kafka_sha256 = filesha256(local.broker_artifacts.kafka)
-    java_sha256  = filesha256(local.broker_artifacts.java)
-  })
-  root_block_device {
-    volume_size           = 12
-    volume_type           = "gp3"
-    encrypted             = true
-    delete_on_termination = true
-  }
-  metadata_options {
-    http_tokens = "required"
-  }
-  credit_specification {
-    cpu_credits = "standard"
-  }
-  tags = { Name = "${var.project_name}-kafka-demo" }
-  depends_on = [
-    aws_iam_role_policy.broker_artifacts,
-    aws_vpc_endpoint.s3,
-    aws_route_table_association.private,
-    aws_vpc_security_group_egress_rule.broker_s3,
-  ]
+  tags                        = { Name = "cluj-traffic-kafka" }
+  user_data                   = <<-EOF
+    #!/bin/bash
+    set -eux
+    dnf install -y java-17-amazon-corretto-headless
+    mkdir -p /opt/kafka /var/lib/kafka
+    curl -fsSL https://archive.apache.org/dist/kafka/3.9.1/kafka_2.13-3.9.1.tgz | tar -xz --strip-components=1 -C /opt/kafka
+    cat > /opt/kafka/config/demo.properties <<CONF
+    process.roles=broker,controller
+    node.id=1
+    controller.quorum.voters=1@127.0.0.1:9093
+    listeners=PLAINTEXT://:9092,CONTROLLER://127.0.0.1:9093
+    advertised.listeners=PLAINTEXT://${aws_eip.kafka.public_ip}:9092
+    controller.listener.names=CONTROLLER
+    listener.security.protocol.map=PLAINTEXT:PLAINTEXT,CONTROLLER:PLAINTEXT
+    log.dirs=/var/lib/kafka
+    num.partitions=3
+    offsets.topic.replication.factor=1
+    transaction.state.log.replication.factor=1
+    transaction.state.log.min.isr=1
+    log.retention.hours=24
+    CONF
+    /opt/kafka/bin/kafka-storage.sh format -t "$(/opt/kafka/bin/kafka-storage.sh random-uuid)" -c /opt/kafka/config/demo.properties
+    cat > /etc/systemd/system/kafka.service <<UNIT
+    [Unit]
+    After=network-online.target
+    [Service]
+    Environment="KAFKA_HEAP_OPTS=-Xms256m -Xmx512m"
+    ExecStart=/opt/kafka/bin/kafka-server-start.sh /opt/kafka/config/demo.properties
+    Restart=on-failure
+    [Install]
+    WantedBy=multi-user.target
+    UNIT
+    systemctl enable --now kafka
+  EOF
 }
 
-# Manage power without terminating the broker or deleting its Kafka/EBS data.
+resource "aws_eip_association" "kafka" {
+  instance_id   = aws_instance.kafka.id
+  allocation_id = aws_eip.kafka.id
+}
+
 resource "aws_ec2_instance_state" "kafka" {
   instance_id = aws_instance.kafka.id
-  state       = var.demo_paused ? "stopped" : "running"
-  force       = false
-  depends_on  = [aws_cloudwatch_event_rule.traffic_generator_schedule]
+  state       = var.running ? "running" : "stopped"
 }
