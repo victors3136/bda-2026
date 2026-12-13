@@ -54,8 +54,8 @@ resource "aws_cloudwatch_metric_alarm" "ingestion_silent" {
   evaluation_periods  = 2
   threshold           = 1
   comparison_operator = "LessThanThreshold"
-  treat_missing_data  = var.schedule_enabled ? "breaching" : "notBreaching"
+  treat_missing_data  = var.schedule_enabled && !var.demo_paused ? "breaching" : "notBreaching"
   dimensions          = { FunctionName = aws_lambda_function.pipeline["ingestion"].function_name }
-  actions_enabled     = var.schedule_enabled
+  actions_enabled     = var.schedule_enabled && !var.demo_paused
   alarm_actions       = var.alarm_action_arns
 }

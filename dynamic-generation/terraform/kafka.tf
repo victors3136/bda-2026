@@ -78,3 +78,11 @@ resource "aws_instance" "kafka" {
     aws_vpc_security_group_egress_rule.broker_s3,
   ]
 }
+
+# Manage power without terminating the broker or deleting its Kafka/EBS data.
+resource "aws_ec2_instance_state" "kafka" {
+  instance_id = aws_instance.kafka.id
+  state       = var.demo_paused ? "stopped" : "running"
+  force       = false
+  depends_on  = [aws_cloudwatch_event_rule.traffic_generator_schedule]
+}

@@ -1,4 +1,9 @@
 # Terraform >= 1.7 supports mocked providers; these tests never contact AWS.
+variables {
+  demo_paused      = false
+  schedule_enabled = true
+}
+
 mock_provider "aws" {
   mock_data "aws_caller_identity" {
     defaults = { account_id = "123456789012" }
@@ -114,5 +119,24 @@ run "configurable_destinations" {
   assert {
     condition     = jsondecode(aws_ssm_parameter.downstream.value).redis_url == var.redis_url && jsondecode(aws_ssm_parameter.downstream.value).delta_lake_url == var.delta_lake_url
     error_message = "Destination URIs must be configurable without code changes."
+  }
+}
+
+run "paused_demo" {
+  command = plan
+  variables {
+    demo_paused = true
+  }
+  assert {
+    condition     = !aws_lambda_event_source_mapping.ingestion.enabled && aws_cloudwatch_event_rule.traffic_generator_schedule.state == "DISABLED"
+    error_message = "Pausing must disable both traffic generation and ingestion."
+  }
+  assert {
+    condition     = aws_ec2_instance_state.kafka.state == "stopped" && !aws_ec2_instance_state.kafka.force
+    error_message = "Pausing must gracefully stop EC2 without terminating its disk."
+  }
+  assert {
+    condition     = length(aws_vpc_endpoint.services) == 0 && !aws_cloudwatch_metric_alarm.ingestion_silent.actions_enabled
+    error_message = "Paused demos must not keep billable interface endpoints or silent-ingestion notifications active."
   }
 }

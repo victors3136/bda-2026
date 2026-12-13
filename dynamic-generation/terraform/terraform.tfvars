@@ -1,7 +1,8 @@
 aws_region                   = "eu-central-1"
 aws_profile                  = "cluj-terraform"
 project_name                 = "cluj-traffic"
-schedule_enabled             = true
+schedule_enabled             = false
+demo_paused                  = true
 schedule_expression          = "rate(1 minute)"
 events_per_invocation        = 100
 kafka_partitions             = 3

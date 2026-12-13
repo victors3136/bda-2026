@@ -53,3 +53,8 @@ output "downstream_config_parameter_name" {
   description = "SSM SecureString name; grant consumer roles ssm:GetParameter to read with decryption. URLs are not printed in outputs."
   value       = aws_ssm_parameter.downstream.name
 }
+
+output "demo_paused" {
+  description = "Whether automated traffic is paused, EC2 stopped, and interface endpoints removed."
+  value       = var.demo_paused
+}

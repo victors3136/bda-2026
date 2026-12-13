@@ -80,7 +80,7 @@ resource "aws_lambda_event_source_mapping" "ingestion" {
   starting_position                  = "TRIM_HORIZON"
   batch_size                         = 100
   maximum_batching_window_in_seconds = 1
-  enabled                            = true
+  enabled                            = !var.demo_paused
   self_managed_event_source {
     endpoints = { KAFKA_BOOTSTRAP_SERVERS = local.kafka_brokers }
   }
@@ -116,7 +116,7 @@ resource "aws_cloudwatch_event_rule" "traffic_generator_schedule" {
   name                = "${var.project_name}-generator-schedule"
   description         = "Generate dataset-backed Cluj-Napoca traffic observations"
   schedule_expression = var.schedule_expression
-  state               = var.schedule_enabled ? "ENABLED" : "DISABLED"
+  state               = var.schedule_enabled && !var.demo_paused ? "ENABLED" : "DISABLED"
   depends_on          = [aws_lambda_invocation.initialize_topics, aws_lambda_event_source_mapping.ingestion]
 }
 

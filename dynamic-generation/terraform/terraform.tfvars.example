@@ -2,6 +2,7 @@ aws_region              = "eu-central-1"
 project_name            = "cluj-traffic"
 schedule_expression     = "rate(1 minute)"
 schedule_enabled        = true
+demo_paused             = false
 events_per_invocation   = 100
 kafka_partitions        = 3
 kafka_retention_hours   = 24

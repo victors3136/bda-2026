@@ -1,0 +1,17 @@
+.DS_Store
+.venv/
+__pycache__/
+handlers/*.zip
+producer/bootstrap
+producer/.build/
+data/roads.json
+artifacts/*.tar.gz
+artifacts/*.tgz
+artifacts/*.sha512
+artifacts/*.sha256
+terraform/.terraform/
+terraform/*.tfstate*
+terraform/*.tfplan
+terraform/*.tfvars
+!terraform/terraform.tfvars.example
+crash.log

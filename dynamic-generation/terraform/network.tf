@@ -93,7 +93,7 @@ resource "aws_vpc_security_group_egress_rule" "endpoints" {
 
 # On-demand Kafka Lambda pollers require private Lambda and STS API connectivity.
 resource "aws_vpc_endpoint" "services" {
-  for_each            = toset(["lambda", "sts", "sqs"])
+  for_each            = toset(var.demo_paused ? [] : ["lambda", "sts", "sqs"])
   vpc_id              = aws_vpc.traffic.id
   service_name        = "com.amazonaws.${var.aws_region}.${each.value}"
   vpc_endpoint_type   = "Interface"

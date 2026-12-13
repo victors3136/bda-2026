@@ -36,6 +36,12 @@ variable "schedule_enabled" {
   default     = true
 }
 
+variable "demo_paused" {
+  description = "Pause generation/ingestion, stop EC2, and remove billable interface endpoints while preserving data."
+  type        = bool
+  default     = false
+}
+
 variable "kafka_raw_topic" {
   description = "Topic containing raw simulated traffic events."
   type        = string
