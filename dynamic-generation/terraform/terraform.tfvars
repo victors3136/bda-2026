@@ -1,0 +1,13 @@
+aws_region                   = "eu-central-1"
+aws_profile                  = "cluj-terraform"
+project_name                 = "cluj-traffic"
+schedule_enabled             = true
+schedule_expression          = "rate(1 minute)"
+events_per_invocation        = 100
+kafka_partitions             = 3
+kafka_retention_hours        = 24
+kafka_raw_topic              = "cluj-traffic-raw"
+kafka_enriched_topic         = "cluj-traffic-events"
+redis_url                    = ""
+delta_lake_url               = ""
+force_destroy_dataset_bucket = false
