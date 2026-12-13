@@ -1,6 +1,47 @@
+
 services:
   redis:
     image: redis:7
     container_name: redis
     ports:
       - "6379:6379"
+    volumes:
+      - redis-data:/data
+    command: ["redis-server", "--appendonly", "yes"]
+
+  spark:
+    image: apache/spark:3.5.1
+    container_name: spark-processor
+    working_dir: /opt/spark/work-dir
+    volumes:
+      - ./:/opt/spark/work-dir
+      - spark-checkpoints:/opt/spark/checkpoints
+    environment:
+      HOME: /tmp
+      PYTHONPATH: /opt/spark/work-dir
+      PYTHONUNBUFFERED: "1"
+      KAFKA_BROKERS: ${KAFKA_BROKERS}
+      KAFKA_TOPIC: ${KAFKA_TOPIC}
+      KAFKA_USERNAME: ${KAFKA_USERNAME}
+      KAFKA_PASSWORD: ${KAFKA_PASSWORD}
+      REDIS_URL: redis://redis:6379/0
+      REDIS_TTL_SECONDS: 1800
+      SPARK_CHECKPOINT_LOCATION: /tmp/spark-checkpoints
+      REDIS_HOST: redis
+      REDIS_PORT: 6379
+    command:
+      - /bin/bash
+      - -c
+      - |
+        pip install redis python-dotenv &&
+        /opt/spark/bin/spark-submit \
+          --conf spark.jars.ivy=/tmp/.ivy2 \
+          --packages org.apache.spark:spark-sql-kafka-0-10_2.12:3.5.1 \
+          spark_processor.py
+    depends_on:
+      - redis
+
+volumes:
+  redis-data:
+  spark-checkpoints:
+  spark-ivy:

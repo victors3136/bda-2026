@@ -35,21 +35,15 @@ from kafka_config import BROKERS, TOPIC
 # CONFIGURATION
 # --------------------------------------------------
 
-REDIS_HOST = os.getenv("REDIS_HOST", "localhost")
+REDIS_HOST = os.getenv("REDIS_HOST", "redis")
 REDIS_PORT = int(os.getenv("REDIS_PORT", "6379"))
 
 REDIS_TTL = 1800
 
 CHECKPOINT_PATH = os.getenv(
-    "SPARK_CHECKPOINT_PATH",
-    "./checkpoints/speed-aggregates"
+    "SPARK_CHECKPOINT_LOCATION",
+    "/tmp/spark-checkpoints"
 )
-
-
-# --------------------------------------------------
-# REDIS CONNECTION
-# --------------------------------------------------
-
 redis_client = redis.Redis(
     host=REDIS_HOST,
     port=REDIS_PORT,
