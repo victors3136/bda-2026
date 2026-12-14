@@ -1,0 +1,9 @@
+fastapi
+uvicorn
+pydantic
+deltalake
+pandas
+pyarrow
+pyspark
+delta-spark
+requests
