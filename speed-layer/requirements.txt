@@ -2,3 +2,4 @@ pyspark==3.5.1
 redis
 python-dotenv
 kafka-python
+python-snappy

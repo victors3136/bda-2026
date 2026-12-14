@@ -320,6 +320,7 @@ if st.sidebar.button("↻ Refresh data", width='stretch'):
     st.rerun()
 
 batch_live, events_live = normalise_batch(load_batch()), normalise_events(load_events())
+live_segments = normalise_batch(load_redis_segments())
 demo_batch, demo_events = demo_data()
 using_batch_demo, using_event_demo = batch_live.empty, events_live.empty
 batch = demo_batch if using_batch_demo else batch_live.copy()
@@ -330,9 +331,13 @@ batch, batch_window_applied = filter_analysis_window(
 events, _ = filter_analysis_window(
     events, window, ("occurred_at", "timestamp", "time", "event_time")
 )
+live_segments, _ = filter_analysis_window(live_segments, window, ("window_end",))
 if area != "All Cluj-Napoca":
     batch = filter_area(batch, area)
     events = filter_area(events, area)
+    live_segments = filter_area(live_segments, area)
+# Live map and headline metrics come from the speed layer; batch is the fallback.
+segments = live_segments if not live_segments.empty else batch
 
 st.markdown('<div class="eyebrow">URBAN MOBILITY · CLUJ-NAPOCA</div>', unsafe_allow_html=True)
 st.title("Traffic intelligence")
@@ -340,11 +345,11 @@ st.markdown('<p class="subtle">A live view of road conditions, historical patter
 now_local = datetime.now().astimezone()
 st.caption(f"Updated {now_local.strftime('%H:%M:%S %Z')} · {window} · {area}")
 
-speeds = pd.to_numeric(batch.get("avg_speed_kmh", pd.Series(dtype=float)), errors="coerce").dropna()
+speeds = pd.to_numeric(segments.get("avg_speed_kmh", pd.Series(dtype=float)), errors="coerce").dropna()
 avg_speed = float(speeds.mean()) if not speeds.empty else 0
 fresh_events = events
 heavy_count = int((speeds < 20).sum())
-delay_per_km = pd.to_numeric(batch.get("estimated_delay_min_per_km", pd.Series(dtype=float)), errors="coerce")
+delay_per_km = pd.to_numeric(segments.get("estimated_delay_min_per_km", pd.Series(dtype=float)), errors="coerce")
 avg_delay_per_km = float(delay_per_km.mean()) if delay_per_km.notna().any() else 0
 cols = st.columns(4)
 cols[0].metric("Average road speed", f"{avg_speed:.0f} km/h", "Across monitored segments")
@@ -363,7 +368,7 @@ with map_tab:
     with left:
         st.subheader("Road conditions")
         st.caption("Segment speeds from the serving layer · select a row to inspect the road.")
-        map_data = batch.dropna(subset=[c for c in ("latitude", "longitude") if c in batch]) if {"latitude", "longitude"}.issubset(batch.columns) else pd.DataFrame()
+        map_data = segments.dropna(subset=[c for c in ("latitude", "longitude") if c in segments]) if {"latitude", "longitude"}.issubset(segments.columns) else pd.DataFrame()
         if not map_data.empty:
             map_data = map_data.copy()
             map_data["status"] = map_data.avg_speed_kmh.apply(severity)
@@ -377,7 +382,7 @@ with map_tab:
             st.warning("Road coordinates are missing from the batch response. Include latitude and longitude for map plotting.")
     with right:
         st.subheader("Segment overview")
-        display = batch[[c for c in ["segment_id", "avg_speed_kmh", "estimated_delay_min_per_km"] if c in batch]].copy()
+        display = segments[[c for c in ["segment_id", "avg_speed_kmh", "estimated_delay_min_per_km"] if c in segments]].copy()
         if not display.empty:
             display["Status"] = display.avg_speed_kmh.apply(severity)
             display = display.rename(columns={"segment_id": "Segment", "avg_speed_kmh": "Speed (km/h)", "estimated_delay_min_per_km": "Estimated delay (min/km)"})

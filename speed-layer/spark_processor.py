@@ -81,12 +81,151 @@ def build_segment_aggregates(events):
     )
     return agg.select(
         "segment_id", "latitude", "longitude", "road_name", "highway", "free_flow_kmh",
-        # Epoch ms computed in Spark so the result does not depend on any timezone.
         (col("w.start").cast("double") * 1000).cast("long").alias("window_start_ms"),
         (col("w.end").cast("double") * 1000).cast("long").alias("window_end_ms"),
         expr("size(array_distinct(transform(obs, x -> x.stream_id)))").alias("vehicle_count"),
         expr("round(aggregate(obs, CAST(0 AS DOUBLE), (acc, x) -> acc + x.speed_kmh) / size(obs), 2)")
         .alias("average_speed_kmh"),
+)
+
+
+# --------------------------------------------------
+# CONVERT EPOCH MILLISECONDS TO EVENT TIME
+# --------------------------------------------------
+
+events = events.withColumn(
+    "event_time",
+    to_timestamp(
+        from_unixtime(
+            (col("timestamp") / 1000).cast("long")
+        )
+    )
+)
+
+
+# --------------------------------------------------
+# FIVE-MINUTE SLIDING WINDOW
+# UPDATE EVERY MINUTE
+# --------------------------------------------------
+
+windowed_events = (
+    events
+    .withWatermark("event_time", "10 minutes")
+    .withColumn(
+        "traffic_window",
+        window(
+            col("event_time"),
+            "5 minutes",
+            "1 minute"
+        )
+    )
+)
+
+# 2. Deduplicate vehicles within each segment and window
+deduplicated_events = (
+    windowed_events
+    .dropDuplicatesWithinWatermark([
+        "traffic_window",
+        "segment_id",
+        "stream_id"
+    ])
+)
+
+# 3. Calculate average speed and unique vehicle count
+aggregated_traffic = (
+    deduplicated_events
+    .groupBy(
+        col("traffic_window").alias("window"),
+        col("segment_id")
+    )
+    .agg(
+        spark_round(
+            avg("speed_kmh"), 2
+        ).alias("average_speed_kmh"),
+
+        count("stream_id").alias("vehicle_count"),
+        avg("latitude").alias("latitude"),
+        avg("longitude").alias("longitude")
+    )
+)
+
+# --------------------------------------------------
+# WRITE PROCESSED DATA TO REDIS
+# --------------------------------------------------
+
+def write_to_redis(batch_df, batch_id):
+
+    rows = batch_df.collect()
+
+    if not rows:
+        return
+
+    pipeline = redis_client.pipeline()
+
+    for row in rows:
+
+        segment = row["segment_id"]
+
+        start = row["window"]["start"]
+        end = row["window"]["end"]
+
+        window_start_ms = int(
+            start.replace(tzinfo=timezone.utc).timestamp()
+            * 1000
+        )
+
+        window_end_ms = int(
+            end.replace(tzinfo=timezone.utc).timestamp()
+            * 1000
+        )
+
+        key = f"traffic:segment:{segment}"
+
+        # Don't allow an older window to overwrite
+        # a newer result for the same segment.
+        current = redis_client.hget(
+            key,
+            "window_end_ms"
+        )
+
+        if current and int(current) > window_end_ms:
+            continue
+
+        data = {
+            "segment_id": segment,
+            "average_speed_kmh": float(
+                row["average_speed_kmh"]
+            ),
+            "vehicle_count": int(row["vehicle_count"]),
+            "latitude": float(row["latitude"]),
+            "longitude": float(row["longitude"]),
+            "window_start": start.isoformat(),
+            "window_end": end.isoformat(),
+            "window_end_ms": window_end_ms,
+            "updated_at": datetime.now(
+                timezone.utc
+            ).isoformat()
+        }
+
+        pipeline.hset(key, mapping=data)
+        pipeline.expire(key, REDIS_TTL)
+
+        # Index segments for easy retrieval
+        pipeline.zadd(
+            "traffic:segments:updated",
+            {segment: window_end_ms}
+        )
+
+    pipeline.expire(
+        "traffic:segments:updated",
+        REDIS_TTL
+    )
+
+    pipeline.execute()
+
+    print(
+        f"Batch {batch_id}: "
+        f"processed {len(rows)} segment results"
     )
 
 

@@ -13,7 +13,7 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY dataIngestion.py dataProces.py servingApi.py ./
+COPY dataIngestion.py dataProces.py servingApi.py kafkaForwarder.py ./
 
 RUN mkdir -p /app/delta_data
 

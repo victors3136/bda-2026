@@ -9,6 +9,19 @@ services:
       - ./delta_data:/app/delta_data
     restart: unless-stopped
 
+  kafka-forwarder:
+    build: .
+    container_name: traffic-kafka-forwarder
+    command: python kafkaForwarder.py
+    environment:
+      PYTHONUNBUFFERED: "1"
+      KAFKA_BROKERS: ${KAFKA_BROKERS}
+      KAFKA_TOPIC: ${KAFKA_TOPIC:-cluj-traffic-events}
+      INGEST_URL: http://data-ingestion:8001/api/traffic/ingest
+    depends_on:
+      - data-ingestion
+    restart: unless-stopped
+
   data-process:
     build: .
     container_name: traffic-data-process
