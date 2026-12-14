@@ -1,4 +1,3 @@
-
 services:
   redis:
     image: redis:7
@@ -8,27 +7,37 @@ services:
     volumes:
       - redis-data:/data
     command: ["redis-server", "--appendonly", "yes"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
 
   spark:
     image: apache/spark:3.5.1
     container_name: spark-processor
+    # Root so the named checkpoint/ivy volumes are writable (they are created root-owned).
+    user: "0"
     working_dir: /opt/spark/work-dir
     volumes:
       - ./:/opt/spark/work-dir
       - spark-checkpoints:/opt/spark/checkpoints
+      - spark-ivy:/tmp/.ivy2
     environment:
       HOME: /tmp
       PYTHONPATH: /opt/spark/work-dir
       PYTHONUNBUFFERED: "1"
       KAFKA_BROKERS: ${KAFKA_BROKERS}
       KAFKA_TOPIC: ${KAFKA_TOPIC}
-      KAFKA_USERNAME: ${KAFKA_USERNAME}
-      KAFKA_PASSWORD: ${KAFKA_PASSWORD}
-      REDIS_URL: redis://redis:6379/0
-      REDIS_TTL_SECONDS: 1800
-      SPARK_CHECKPOINT_LOCATION: /tmp/spark-checkpoints
+      KAFKA_USERNAME: ${KAFKA_USERNAME:-}
+      KAFKA_PASSWORD: ${KAFKA_PASSWORD:-}
       REDIS_HOST: redis
       REDIS_PORT: 6379
+      REDIS_TTL_SECONDS: ${REDIS_TTL_SECONDS:-1800}
+      REDIS_EVENTS_TTL_SECONDS: ${REDIS_EVENTS_TTL_SECONDS:-10800}
+      SPARK_TRIGGER_INTERVAL: ${SPARK_TRIGGER_INTERVAL:-30 seconds}
+      SPARK_WATERMARK: ${SPARK_WATERMARK:-10 minutes}
+      SPARK_CHECKPOINT_LOCATION: /opt/spark/checkpoints
     command:
       - /bin/bash
       - -c
@@ -39,7 +48,8 @@ services:
           --packages org.apache.spark:spark-sql-kafka-0-10_2.12:3.5.1 \
           spark_processor.py
     depends_on:
-      - redis
+      redis:
+        condition: service_healthy
 
 volumes:
   redis-data:

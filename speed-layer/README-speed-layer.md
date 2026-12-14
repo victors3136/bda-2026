@@ -58,7 +58,12 @@ API / frontend / other consumers
                                       functions for segment aggregates.
 
   `redis_query.py`                    Command-line helper for inspecting
-                                      Redis data.
+                                      Redis data (`--events` shows the
+                                      incident list).
+
+  `tests/test_redis_store.py`         Unit tests for the Redis write logic
+                                      (`pip install pytest fakeredis`,
+                                      then `python -m pytest tests`).
 
   `models.py`                         Traffic event model and basic event
                                       validation helper.
@@ -84,7 +89,8 @@ For the recommended Docker workflow:
 1.  Docker Desktop installed and running.
 2.  Git access to the project repository.
 3.  Kafka bootstrap server address and topic name from the Kafka team.
-4.  Kafka username/password if the cluster requires SASL/SCRAM
+4.  Kafka username/password only if the cluster requires SASL/SCRAM
+    (the shared AWS broker does not: leave both empty)
     authentication.
 5.  Network/VPN access to the Kafka cluster, if required by the
     organization.
@@ -109,8 +115,8 @@ Fill in the values supplied by the Kafka team:
 ``` dotenv
 KAFKA_BROKERS=your-real-broker-host:9092
 KAFKA_TOPIC=cluj-traffic-events
-KAFKA_USERNAME=your-username
-KAFKA_PASSWORD=your-password
+KAFKA_USERNAME=
+KAFKA_PASSWORD=
 ```
 
 Do not use the literal example hostname. `KAFKA_BROKERS` must be a
@@ -126,15 +132,12 @@ For a cluster without SASL credentials, leave `KAFKA_USERNAME` and
 `KAFKA_PASSWORD` empty only if the Kafka team confirms that the cluster
 allows unauthenticated access.
 
-Configure Redis according to the implementation in your branch:
-
--   If `redis_store.py` uses `REDIS_URL`, use `redis://redis:6379/0`
-    from inside the Compose network when Redis is the Compose service
-    named `redis`.
--   If your `spark_processor.py` uses `REDIS_HOST` and `REDIS_PORT`, set
-    `REDIS_HOST=redis` and `REDIS_PORT=6379` for the Spark container.
--   `localhost` inside the Spark container refers to the Spark container
-    itself, **not** the Redis container.
+Redis needs no configuration for the Compose setup: the Spark service
+gets `REDIS_HOST=redis` and `REDIS_PORT=6379`. `redis_store.py` reads
+`REDIS_URL` first, then `REDIS_HOST`/`REDIS_PORT`/`REDIS_DB` (the same
+variables as `frontend/app.py`). `localhost` inside the Spark container
+refers to the Spark container itself, **not** the Redis container; on the
+Windows host (e.g. for `redis_query.py`) `localhost:6379` is correct.
 
 Never commit `.env`, paste credentials into issues/chat, or share
 secrets in screenshots. Keep `.env` local; commit changes to
@@ -244,76 +247,77 @@ The Spark job is configured for:
 The aggregation groups by `segment_id` and event-time window, and
 calculates:
 
--   `average_speed_kmh`: average of `speed_kmh` for the deduplicated
-    events.
--   `vehicle_count`: count of deduplicated `stream_id` values.
+-   `average_speed_kmh`: mean `speed_kmh` over the distinct events in the
+    window (events are distinct by `event_id`, so producer retries are
+    not counted twice).
+-   `vehicle_count`: number of distinct `stream_id` values (cars) in the
+    window.
 
-Deduplication uses:
+Deduplication happens inside the aggregation (`collect_set` of
+`event_id`/`stream_id`/`speed_kmh`), so the job has a single stateful
+operator and can use `update` output mode.
 
-``` text
-segment_id + stream_id + traffic_window
-```
+Because each event touches five overlapping windows, one micro-batch
+holds up to five rows per segment. Only the **trailing full window** is
+written to Redis (the latest window that already spans 5 minutes of
+history); a window older than what Redis already holds never overwrites
+it. Events later than the watermark may be discarded. Output timing
+depends on event-time progress, so a window is not written exactly five
+wall-clock minutes after it starts.
 
-Events later than the watermark threshold may be discarded. The exact
-output timing depends on event-time progress and the watermark, so a
-five-minute window is not necessarily written to Redis exactly when five
-wall-clock minutes have elapsed.
+### Stable vehicle identity
 
-### Important producer requirement: stable vehicle identity
+The Go generator now uses stable car IDs (`car_0` ... `car_199`) as
+`stream_id` and a unique `event_id` per car per minute, so
+`vehicle_count` is a true distinct-car count.
 
-The `stream_id` used for deduplication must identify the same vehicle
-consistently across its events if `vehicle_count` is intended to mean
-**distinct vehicles**.
+### Segment IDs
 
-The current Go generator in the repository creates a new random
-`stream_id` for each message. With that behavior, Spark cannot reliably
-recognize repeated events from the same vehicle; the count is
-effectively a count of distinct event IDs. The producer team should
-provide a stable vehicle ID (or add a separate `vehicle_id` and update
-the event schema and deduplication logic) before presenting this metric
-as a true unique-vehicle count.
+Every event must carry a non-empty `segment_id` (a road-network edge).
+Events without one are filtered out; there is no latitude/longitude
+grid-cell fallback any more.
 
-Every event must also include a valid, non-empty `segment_id`
-representing a road-network edge. Events without it are filtered out. Do
-not assume latitude/longitude will be converted automatically into a
-road segment.
+### Congestion events
+
+A second streaming query pushes every event slower than 35 km/h to the
+Redis list `traffic:events:recent` (newest first, capped at 1000 entries,
+3 h TTL). The frontend incident feed reads this list, so
+`redis_writer.py` is no longer needed.
 
 ## 6. Kafka event format
 
-Each Kafka message value must be JSON with the following fields:
+Each Kafka message value must be JSON (full description in
+[dynamic-generation/README.md](../dynamic-generation/README.md#event-format)):
 
 ``` json
 {
-  "stream_id": "vehicle-123",
-  "timestamp": 1797163200000,
-  "latitude": 46.7712,
-  "longitude": 23.6236,
-  "speed_kmh": 38.5,
-  "segment_id": "road-edge-456"
+  "event_id": "car_42-29451230",
+  "stream_id": "car_42",
+  "segment_id": "5040332043_3281734363_0",
+  "timestamp": 1767073800000,
+  "latitude": 46.7554476,
+  "longitude": 23.5604593,
+  "speed_kmh": 13,
+  "road_name": "Strada Izlazului",
+  "highway": "secondary",
+  "length_m": 21.7,
+  "free_flow_kmh": 38,
+  "congestion_ratio": 0.34
 }
 ```
 
-  -------------------------------------------------------------------------------
-  Field             Type              Required          Notes
-  ----------------- ----------------- ----------------- -------------------------
-  `stream_id`       string            Yes               Stable vehicle identifier
-                                                        for meaningful
-                                                        deduplication/counting.
-
-  `timestamp`       integer           Yes               Unix epoch timestamp in
-                                                        **milliseconds**.
-
-  `latitude`        number            Yes in the event  Latitude.
-                                      contract          
-
-  `longitude`       number            Yes in the event  Longitude.
-                                      contract          
-
-  `speed_kmh`       number            Yes               Speed in km/h.
-
-  `segment_id`      string            Yes               Road-network edge/segment
-                                                        identifier.
-  -------------------------------------------------------------------------------
+  Field                                  Required  Notes
+  -------------------------------------- --------- ---------------------------------
+  `stream_id`                            Yes       Car id, stable across events.
+  `segment_id`                           Yes       Road segment (edge) id, non-empty.
+  `timestamp`                            Yes       Unix epoch **milliseconds**.
+  `latitude`, `longitude`                Yes       Centre of the road segment.
+  `speed_kmh`                            Yes       Number (read as double).
+  `event_id`                             No        Unique per car per minute; used to drop retries.
+                                                   Falls back to `stream_id-timestamp`.
+  `road_name`, `highway`,                No        Copied into the Redis segment hash
+  `free_flow_kmh`                                  when present.
+  `length_m`, `congestion_ratio`         No        Parsed, not used by the job.
 
 The JSON field names and types must match the schema in
 `spark_processor.py`. If the producer changes the schema, coordinate the
@@ -336,26 +340,24 @@ traffic:segment:road-edge-456
 
 Hash fields:
 
-  -----------------------------------------------------------------------
-  Field                               Meaning
-  ----------------------------------- -----------------------------------
-  `segment_id`                        Road segment identifier.
-
-  `window_start`                      Start of the aggregate window
-                                      (ISO-8601 timestamp).
-
-  `window_end`                        End of the aggregate window
-                                      (ISO-8601 timestamp).
-
-  `average_speed_kmh`                 Average speed for that
-                                      segment/window.
-
-  `vehicle_count`                     Count of deduplicated stream IDs
-                                      for that segment/window.
-
-  `updated_at`                        Redis write/update time as Unix
-                                      epoch seconds.
-  -----------------------------------------------------------------------
+  Field                 Meaning
+  --------------------- ------------------------------------------------------
+  `segment_id`          Road segment identifier.
+  `window_start`        Start of the aggregate window (ISO-8601, UTC).
+  `window_end`          End of the aggregate window (ISO-8601, UTC).
+  `window_end_ms`       `window_end` as epoch milliseconds (used to stop older
+                        windows overwriting newer ones).
+  `average_speed_kmh`   Average speed for that segment/window.
+  `vehicle_count`       Distinct cars in that segment/window.
+  `updated_at`          Redis write time, Unix epoch **seconds**.
+  `latitude`,           Segment centre. The frontend needs these to place the
+  `longitude`           segment on the map (it can no longer decode them from a
+                        `cell_` id).
+  `road_name`,          Copied from the event when available.
+  `highway`,
+  `free_flow_kmh`
+  `congestion_ratio`    `average_speed_kmh / free_flow_kmh`, capped at 1
+                        (only when `free_flow_kmh` is known).
 
 A sorted-set index is also maintained:
 
@@ -363,7 +365,8 @@ A sorted-set index is also maintained:
 traffic:segments:updated
 ```
 
-Its members are segment IDs, scored by their last update time. It
+Its members are segment IDs, scored by their last update time (epoch
+seconds). Members older than the TTL are removed on every write. It
 supports listing recently updated segments.
 
 Both the segment hash and index use a default TTL of 1,800 seconds. The
@@ -432,9 +435,11 @@ the Spark process and must persist across normal container restarts.
 -   Keep the same checkpoint location when restarting the same query.
 -   A new/empty checkpoint combined with `startingOffsets=latest` starts
     from new events and does not backfill older Kafka messages.
--   For local troubleshooting, a temporary path under `/tmp` can avoid
-    mounted-volume permission problems, but `/tmp` is not durable and
-    can be lost when the container is recreated.
+-   The Compose file stores checkpoints in the `spark-checkpoints`
+    volume (`/opt/spark/checkpoints`, one sub-folder per query) and runs
+    the Spark container as root so the volume is writable. Outside
+    Compose the default is `/tmp/spark-checkpoints`, which is not
+    durable.
 -   For team/shared use, configure a persistent Docker volume or another
     durable storage location and ensure the Spark container user has
     write permissions.
