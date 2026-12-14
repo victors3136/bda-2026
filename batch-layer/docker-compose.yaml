@@ -1,0 +1,32 @@
+services:
+  data-ingestion:
+    build: .
+    container_name: traffic-data-ingestion
+    command: python dataIngestion.py
+    ports:
+      - "8001:8001"
+    volumes:
+      - ./delta_data:/app/delta_data
+    restart: unless-stopped
+
+  data-process:
+    build: .
+    container_name: traffic-data-process
+    command: python dataProces.py
+    volumes:
+      - ./delta_data:/app/delta_data
+    depends_on:
+      - data-ingestion
+    restart: unless-stopped
+
+  serving-api:
+    build: .
+    container_name: traffic-serving-api
+    command: python servingApi.py
+    ports:
+      - "8000:8000"
+    volumes:
+      - ./delta_data:/app/delta_data
+    depends_on:
+      - data-process
+    restart: unless-stopped
