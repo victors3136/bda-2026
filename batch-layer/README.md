@@ -1,140 +1,108 @@
-# Cluj-Napoca Traffic Data Lake & Batch Processing
+# Batch layer
 
-Ingestion, **Delta Lake** storage, **Apache Spark** batch processing, and REST API serving component for the Cluj-Napoca traffic monitoring system.
+Stores traffic events in Delta Lake, aggregates them per road segment and hour with
+Spark, and serves the result over a REST API for the dashboard.
 
-## Architecture & Data Flow
-
-The system is split into 3 microservices sharing a common storage volume (`./delta_data`):
-
-1. **Data Ingestion (`dataIngestion.py` — Port `8001`):**
-   * Receives traffic events via `POST` from the data generator service.
-   * Validates the JSON payload using Pydantic and appends raw events into the `raw_traffic_events` Delta table, partitioned by date (`event_date`).
-2. **Batch Processing (`dataProces.py` — Apache Spark):**
-   * Runs periodically (every 60 seconds) and reads raw events from `raw_traffic_events`.
-   * Cleans, deduplicates, and aggregates metrics per road segment and hour into the `hourly_road_averages` Delta table and exports a backup `aggregates_fallback.parquet` file.
-3. **Serving API (`servingApi.py` — Port `8000`):**
-   * Exposes aggregated traffic data via `GET /api/traffic/aggregates` for the Streamlit dashboard frontend.
-
----
-
-## Batch Aggregation Logic, Filtering & Formulas
-
-The Spark batch job (`dataProces.py`) processes raw events through the following pipeline:
-
-### 1. Deduplication & Filtering
-* **Deduplication:** Drops duplicate records based on the unique `event_id` (`dropDuplicates(["event_id"])`) so retries from the producer do not skew averages.
-* **Null/Zero Protection:** Only road segments with at least one recorded event are included in the output (unobserved segments are not artificially padded with zero speeds).
-* **API Query Filtering (`servingApi.py`):** Consumers can filter the aggregated output dynamically using:
-  * `hour` (integer `0–23`): Filters records matching the exact UTC hour extracted from `timestamp`.
-  * `road_name` (string): Case-insensitive substring match on the street name.
-
-### 2. Event-Level Calculations
-Before grouping, Spark computes travel times and delay for each individual observation:
-
-* **Free-Flow Travel Time (minutes):**
-  $$T_{\text{free}} = \begin{cases} \dfrac{\text{length\_m} / 1000}{\text{free\_flow\_kmh}} \times 60 & \text{if } \text{free\_flow\_kmh} > 0 \\ 0 & \text{otherwise} \end{cases}$$
-
-* **Actual Travel Time (minutes):**
-  $$T_{\text{actual}} = \begin{cases} \dfrac{\text{length\_m} / 1000}{\text{speed\_kmh}} \times 60 & \text{if } \text{speed\_kmh} > 0 \\ T_{\text{free}} + 15.0 & \text{if } \text{speed\_kmh} = 0 \text{ (closed/blocked road penalty)} \end{cases}$$
-
-* **Event Delay (minutes):**
-  $$\text{delay\_min} = \max\left(0.0,\; T_{\text{actual}} - T_{\text{free}}\right)$$
-
-### 3. Group-By Aggregations (`segment_id`, `hour`)
-Events are grouped by `(segment_id, road_name, highway, latitude, longitude, hour)` and reduced using the following formulas (for $N$ unique events in the group):
-
-* **Average Speed (`avg_speed_kmh`):**
-  $$\text{avg\_speed\_kmh} = \frac{1}{N} \sum_{i=1}^{N} \text{speed\_kmh}_i$$
-
-* **Average Delay (`avg_delay_min`):**
-  $$\text{avg\_delay\_min} = \frac{1}{N} \sum_{i=1}^{N} \text{delay\_min}_i$$
-
-* **Average Congestion Ratio (`avg_congestion_ratio`):**
-  $$\text{avg\_congestion\_ratio} = \frac{1}{N} \sum_{i=1}^{N} \text{congestion\_ratio}_i \quad \left(\text{where } \text{congestion\_ratio}_i = \frac{\text{speed\_kmh}_i}{\text{free\_flow\_kmh}_i}\right)$$
-
-* **Observation Count (`observation_count`):**
-  $$\text{observation\_count} = N = \text{count}(\text{event\_id})$$
-
-* **Closed Road Events (`closed_road_events`):**
-  $$\text{closed\_road\_events} = \sum_{i=1}^{N} \mathbb{I}(\text{speed\_kmh}_i = 0)$$
-
----
-
-
-
-
-## Running with Docker 
-
-### 1. Start the services
-Ensure ports `8000` and `8001` are free, then run:
-
-```bash
-docker compose up --build -d
+```mermaid
+flowchart LR
+    P[events<br/>HTTP POST :8001] --> I[dataIngestion.py]
+    I --> RAW[(Delta Lake<br/>raw_traffic_events)]
+    RAW --> S[dataProces.py<br/>Spark, every 60 s]
+    S --> AGG[(Delta Lake<br/>hourly_road_averages)]
+    AGG --> A[servingApi.py<br/>REST :8000]
+    A --> F[frontend]
 ```
 
-### 2. Check container status and logs
-```bash
-# Check the status of all 3 containers
-docker compose ps
+## How it works
 
-# Follow Apache Spark batch processing logs in real time
-docker logs -f traffic-data-process
+- **Ingestion** (`:8001`): validates incoming events and appends them to the
+  `raw_traffic_events` Delta table, partitioned by date. Empty road names become
+  `Unknown Road`.
+- **Processing** (every 60 s): removes duplicate `event_id`s, then groups by segment and
+  UTC hour. Results go to the `hourly_road_averages` Delta table and to
+  `aggregates_fallback.parquet`.
+- **Serving** (`:8000`): returns the aggregates, optionally filtered by hour or road name.
+- All three services share the `./delta_data` folder.
+
+Per event, before grouping:
+
+| Value | Formula |
+|---|---|
+| Free-flow time (min) | `length_m / 1000 / free_flow_kmh * 60` (0 if `free_flow_kmh` is 0) |
+| Actual time (min) | `length_m / 1000 / speed_kmh * 60`; closed road (`speed_kmh = 0`): free-flow time + 15 |
+| Delay (min) | `max(0, actual - free_flow)` |
+
+Per segment and hour:
+
+| Output | Formula |
+|---|---|
+| `avg_speed_kmh` | average of `speed_kmh` |
+| `avg_delay_min` | average of delay |
+| `avg_congestion_ratio` | average of `congestion_ratio` |
+| `observation_count` | number of events |
+| `closed_road_events` | number of events with `speed_kmh = 0` |
+
+## Files
+
+| File | Purpose |
+|---|---|
+| `dataIngestion.py` | Ingestion API → raw Delta table |
+| `dataProces.py` | Spark job → hourly aggregates |
+| `servingApi.py` | Serving API for the dashboard |
+| `simulator.py` | Sends test events to the ingestion API |
+| `docker-compose.yaml`, `Dockerfile` | Runs the three services |
+| `run_all.sh` | Starts everything locally in separate terminal tabs (Linux, paths hard-coded) |
+| `requirements.txt` | Python packages |
+
+## Run
+
+With Docker (ports 8000 and 8001 must be free):
+
+```sh
+docker compose up --build -d          # start the three services
+docker compose ps                     # check status
+docker logs -f traffic-data-process   # follow Spark
+docker compose down                   # stop
 ```
 
-### 3. Stop the services
-```bash
-docker compose down
-```
+Without Docker (needs Java for Spark):
 
----
-
-## Running Locally (Without Docker)
-
-
-### Startup Steps
-```bash
-# 1. Create and activate a virtual environment
+```sh
 python -m venv venv
-source venv/bin/activate        # Linux / macOS
-# .\venv\Scripts\Activate.ps1   # Windows PowerShell
-
-# 2. Install dependencies
+source venv/bin/activate          # Windows: .\venv\Scripts\Activate.ps1
 pip install -r requirements.txt
-
-# 3. Start each service in a separate terminal:
-python dataIngestion.py
+python dataIngestion.py           # each in its own terminal
 python dataProces.py
 python servingApi.py
 ```
 
----
+Test it end to end:
 
-## API Contracts & Data Schemas
-
-### 1. Event Ingestion (`POST /api/traffic/ingest` or `POST /write`)
-Accepts a single JSON object or a list of JSON objects on port `8001`:
-
-```json
-{
-  "event_id": "car_42-29451230",
-  "stream_id": "car_42",
-  "segment_id": "5040332043_3281734363_0",
-  "timestamp": 1767073800000,
-  "latitude": 46.7554476,
-  "longitude": 23.5604593,
-  "speed_kmh": 13,
-  "road_name": "Strada Izlazului",
-  "highway": "secondary",
-  "length_m": 21.7,
-  "free_flow_kmh": 38,
-  "congestion_ratio": 0.34
-}
+```sh
+pip install requests
+python simulator.py
 ```
 
-### 2. Query Aggregates (`GET /api/traffic/aggregates`)
-Available on port `8000`. Supports optional query parameters `?hour=8` (`0-23` range) and `?road_name=Turzii`.
+After the first Spark cycle, open `http://localhost:8000/api/traffic/aggregates`, or
+the interactive docs at `http://localhost:8000/docs`.
 
-**Example Response:**
+## Configuration
+
+| Setting | Value |
+|---|---|
+| Ingestion API | `http://localhost:8001` |
+| Serving API | `http://localhost:8000` |
+| Storage | `./delta_data` |
+| Processing interval | 60 seconds |
+
+## Data format
+
+Input: `POST /api/traffic/ingest` (or `POST /write`) with one event or a list of events,
+in the format from [dynamic-generation](../dynamic-generation/README.md#data-format).
+
+Output: `GET /api/traffic/aggregates`, optional `?hour=8` (0–23) and
+`?road_name=Turzii` (case-insensitive match):
+
 ```json
 {
   "data": [
@@ -155,13 +123,8 @@ Available on port `8000`. Supports optional query parameters `?hour=8` (`0-23` r
 }
 ```
 
-## End-to-End Testing
+## Notes
 
-To simulate Cluj-Napoca traffic across multiple time slots and scenarios (rush hour, free-flowing traffic, road closures), run the included simulator:
-
-```bash
-pip install requests
-python simulator.py
-```
-
-After the first Spark processing cycle completes, inspect the aggregated output in your browser at `http://localhost:8000/api/traffic/aggregates` or via the interactive Swagger UI at `http://localhost:8000/docs`.
+- Nothing forwards Kafka events to the ingestion API yet; data currently comes only
+  from `simulator.py`.
+- Each cycle recomputes all aggregates from the full raw table.
