@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Pauses everything: dashboard, speed layer, batch layer, then the AWS generator + Kafka. All data is kept.
+
 set -euo pipefail
 cd "$(dirname "$0")"
 export PATH="$PATH:/Applications/Docker.app/Contents/Resources/bin"

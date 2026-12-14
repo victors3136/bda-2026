@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Starts everything: AWS generator + Kafka, speed layer, batch layer and the dashboard.
+
 set -euo pipefail
 cd "$(dirname "$0")"
 export PATH="$PATH:/Applications/Docker.app/Contents/Resources/bin"
