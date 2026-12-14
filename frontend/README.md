@@ -23,27 +23,32 @@ Configure the data sources before starting Streamlit:
 | `BATCH_API_URL` | HTTP endpoint for Delta Lake/batch aggregates | JSON list or object with a `data`, `results`, `segments`, or `observations` list |
 | `BATCH_DATA_PATH` | Local CSV or Parquet aggregate file (used if no batch API is set/available) | One row per road segment and optionally hour |
 | `SPEED_API_URL` | HTTP endpoint for the recent-event serving API | JSON list or object with a `data`, `results`, or `events` list |
-| `REDIS_URL` | Redis connection URL for speed-store events (fallback when no speed API responds) | List of JSON objects at `traffic:events:recent` by default |
+| `REDIS_URL` | Optional Redis connection URL; takes precedence over host/port | Used for events and Spark segment aggregates |
+| `REDIS_HOST` / `REDIS_PORT` | Redis connection settings, matching `speed-layer/spark-processor.py` defaults (`localhost:6379`) | Used when `REDIS_URL` is unset |
+| `REDIS_DB` | Optional Redis database number (default `0`) | Same Redis instance used by the speed layer |
 | `REDIS_EVENTS_KEY` | Redis list key override | JSON event records |
 
 Example PowerShell setup:
 
 ```powershell
 $env:BATCH_API_URL = "http://localhost:8000/api/traffic/aggregates"
-$env:SPEED_API_URL = "http://localhost:8000/api/traffic/events?window=1h"
-$env:REDIS_URL = "redis://localhost:6379/0"
+# Optional when Redis is local; these match speed-layer defaults.
+$env:REDIS_HOST = "localhost"
+$env:REDIS_PORT = "6379"
 streamlit run app.py
 ```
 
-The app only reads from these services. It expects source services to handle Kafka consumption, event correlation, and Delta/Redis writes as drawn in the architecture.
+The app reads the speed layer's `traffic:events:recent` Redis list and its `traffic:segments:updated` sorted set plus `traffic:segment:<segment_id>` hashes. Segment hashes expose `average_speed_kmh` and `vehicle_count`, which the dashboard maps to its speed and observation fields. The app does not consume Kafka directly; the speed-layer writer and Spark processor remain responsible for Kafka consumption and Redis writes.
 
 ### Batch record fields
 
-Required for the segment overview: `road_name`, `avg_speed_kmh`. Useful fields: `avg_delay_min`, `observation_count`, `latitude`, `longitude`, and `hour` (0–23). The app accepts aliases such as `road`, `segment_name`, `average_speed_kmh`, `speed_kmh`, `lat`, `lon`, and `lng`.
+For Redis segment aggregates, `average_speed_kmh` and `vehicle_count` are supplied by the Spark processor, and `segment_id` identifies the segment. Cell IDs (`cell_<latitude>_<longitude>`) are decoded to approximate map coordinates. For the optional HTTP/file batch source, useful fields are `segment_id`, `avg_speed_kmh`, `observation_count`, `latitude`, `longitude`, and `hour` (0–23). The app accepts speed/count/coordinate aliases such as `average_speed_kmh`, `speed_kmh`, `vehicle_count`, `lat`, `lon`, and `lng`.
+
+Delay is derived in the frontend from average speed because the serving data does not provide it. The estimate is `max(0, 60 / speed_kmh - 60 / 50)` minutes per kilometre, using 50 km/h as the free-flow reference. It is an estimate per kilometre because segment lengths are not currently available.
 
 ### Event record fields
 
-Useful fields: `event_id`, `road_name`, `event_type`, `severity`, `occurred_at` (ISO 8601), `description`, `latitude`, and `longitude`. Common aliases `road`, `type`, `timestamp`, `time`, `lat`, `lon`, and `lng` are also accepted. Redis records should be JSON strings in a Redis list; newest events should be placed at the head of the list.
+The speed-layer Redis writer stores `event_id`, `event_type`, `severity`, `occurred_at` (ISO 8601), `latitude`, `longitude`, and `description` as JSON strings in `traffic:events:recent`; newest events are at the head of the list. The frontend identifies events by `segment_id` when available, otherwise by their coordinates or event ID. Common aliases `type`, `timestamp`, `time`, `lat`, `lon`, and `lng` are also accepted for optional API sources.
 
 ### Route recommendations
 
@@ -51,9 +56,9 @@ The route planner currently illustrates the intended city-planner experience wit
 
 ## Dashboard sections
 
-- **Live traffic map:** road segment speed and delay, color-coded as free flowing (≥35 km/h), moderate (20–34 km/h), or heavy (<20 km/h).
-- **Route planner:** journey time, distance, traffic level, and roads used.
-- **Historical patterns:** hourly speed and per-road average delay from batch aggregates.
+- **Live traffic map:** segment speed and estimated delay per kilometre, color-coded as free flowing (≥35 km/h), moderate (20–34 km/h), or heavy (<20 km/h).
+- **Route planner:** sample journey time, distance, and traffic level.
+- **Historical patterns:** hourly speed and per-segment estimated delay from batch aggregates.
 - **Incident feed:** recent correlated traffic events, with optional event map.
 
-Area selection, event visibility, route visibility, and manual refresh are available in the sidebar.
+The **Analysis window** filters events by `occurred_at` and batch aggregates by their first available timestamp field (`window_end`, `updated_at`, `timestamp`, `observed_at`, `event_time`, `datetime`, or `date`). If a batch source has no timestamp, the dashboard reports that it could not time-filter those rows. Results are limited to the data retained by the source: for example, the speed layer keeps recent events for up to three hours. Area selection uses coordinates; event visibility and manual refresh are also available in the sidebar.
