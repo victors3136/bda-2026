@@ -14,7 +14,7 @@ flowchart LR
 - Roads come from the Hugging Face dataset
   [victors3136/cluj-napoca-road-network](https://huggingface.co/datasets/victors3136/cluj-napoca-road-network)
   (7,427 segments). They are built into the Lambda.
-- 200 cars (`car_0` … `car_199`) each drive a 30-minute trip, moving to a connected road
+- 1,000 cars (`car_0` … `car_999`) each drive a 30-minute trip, moving to a connected road
   segment every minute, then start a new trip elsewhere.
 - Speed is based on the segment's free-flow and TomTom speeds. It is 30% lower at rush
   hour (07–10, 16–19 local time), varies by ±20%, and never exceeds the speed limit.
@@ -46,7 +46,7 @@ make destroy   # delete everything
 ```
 
 Logs: `aws logs tail /aws/lambda/cluj-traffic-generator --follow`. Each run logs
-`published=200`.
+`published=1000`.
 
 ## Configuration
 
@@ -57,7 +57,7 @@ Set in `terraform/terraform.tfvars`:
 | `aws_profile` | none | Local AWS CLI profile, e.g. `cluj-terraform` |
 | `aws_region` | `eu-central-1` | AWS region |
 | `running` | `true` | `false` stops Kafka and the schedule |
-| `fleet_size` | `200` | Number of simulated cars |
+| `fleet_size` | `1000` | Number of simulated cars |
 
 ## Data format
 

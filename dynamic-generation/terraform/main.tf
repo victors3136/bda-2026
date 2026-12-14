@@ -33,7 +33,7 @@ variable "running" {
 variable "fleet_size" {
   description = "Number of simulated cars; each publishes one event per minute."
   type        = number
-  default     = 200
+  default     = 1000
 }
 
 locals {
