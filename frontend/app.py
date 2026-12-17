@@ -23,7 +23,6 @@ import streamlit as st
 st.set_page_config(page_title="Cluj Traffic Intelligence", page_icon="🚦", layout="wide")
 
 CITY_CENTER = (46.7712, 23.6236)
-FREE_FLOW_SPEED_KMH = 50
 AREA_BOUNDS = {
     "City centre": (46.765, 46.780, 23.580, 23.612),
     "Mănăștur": (46.730, 46.770, 23.530, 23.592),
@@ -36,6 +35,11 @@ DEMO_COORDINATES = [
     (46.7781, 23.5801), (46.7535, 23.5962), (46.7521, 23.5701),
     (46.7718, 23.5965),
 ]
+DEMO_ROAD_NAMES = [
+    "Calea Florești", "Memorandumului", "Bulevardul 21 Decembrie 1989",
+    "Calea Turzii", "Aurel Vlaicu", "Fabricii", "Horea",
+    "Observatorului", "Calea Mănăștur", "Piața Avram Iancu",
+]
 
 
 def demo_data() -> tuple[pd.DataFrame, pd.DataFrame]:
@@ -46,12 +50,13 @@ def demo_data() -> tuple[pd.DataFrame, pd.DataFrame]:
         rush = 1.0 if 7 <= now.astimezone().hour <= 9 or 16 <= now.astimezone().hour <= 19 else 0.65
         speed = max(8, min(55, (48 - (i * 7 % 27)) * rush))
         segment_id = f"cell_{latitude:.3f}_{longitude:.3f}"
-        batch_rows.append({"segment_id": segment_id, "avg_speed_kmh": round(speed + 5, 1),
+        batch_rows.append({"segment_id": segment_id, "road_name": DEMO_ROAD_NAMES[i], "avg_speed_kmh": round(speed + 5, 1),
+                           "avg_delay_min": round(max(0, (45 - speed) / 8), 2),
                            "observation_count": 110 + i * 19, "hour": now.hour,
                            "window_end": now.isoformat(),
                            "latitude": latitude, "longitude": longitude})
         if speed < 35:
-            event_rows.append({"event_id": f"demo-{i}", "segment_id": segment_id,
+            event_rows.append({"event_id": f"demo-{i}", "segment_id": segment_id, "road_name": DEMO_ROAD_NAMES[i],
                                "event_type": "congestion", "severity": "high" if speed < 22 else "medium",
                                "occurred_at": (now - timedelta(minutes=5 + i * 4)).isoformat(),
                                "latitude": latitude, "longitude": longitude,
@@ -71,24 +76,25 @@ def _records(payload: Any) -> list[dict[str, Any]]:
 
 @st.cache_data(ttl=45, show_spinner=False)
 def load_batch() -> pd.DataFrame:
-    url = os.getenv("BATCH_API_URL", "").strip()
+    # The batch layer's Delta Lake serving API is the primary batch source.
+    url = os.getenv("BATCH_API_URL", "http://localhost:8000/api/traffic/aggregates").strip()
     if url:
         try:
             response = requests.get(url, timeout=8)
             response.raise_for_status()
-            return pd.DataFrame(_records(response.json()))
+            data = pd.DataFrame(_records(response.json()))
+            if not data.empty:
+                return data
         except (requests.RequestException, ValueError):
             pass
     path = os.getenv("BATCH_DATA_PATH", "").strip()
     if path and os.path.isfile(path):
         try:
-            return pd.read_parquet(path) if path.lower().endswith(".parquet") else pd.read_csv(path)
+            data = pd.read_parquet(path) if path.lower().endswith(".parquet") else pd.read_csv(path)
+            if not data.empty:
+                return data
         except (OSError, ValueError, ImportError):
             pass
-    
-    redis_data = load_redis_segments()
-    if not redis_data.empty:
-        return redis_data
     return pd.DataFrame()
 
 
@@ -110,24 +116,15 @@ def redis_client():
 
 @st.cache_data(ttl=10, show_spinner=False)
 def load_redis_segments() -> pd.DataFrame:
-    """Read Spark's traffic:segments:updated index and segment hashes."""
+    """Load the speed-layer's latest per-segment aggregates from Redis."""
     try:
         client = redis_client()
         segment_ids = client.zrevrange("traffic:segments:updated", 0, 999)
         rows = []
         for segment_id in segment_ids:
             record = client.hgetall(f"traffic:segment:{segment_id}")
-            if not record:
-                continue
-            
-            if str(segment_id).startswith("cell_"):
-                try:
-                    _, lat, lon = str(segment_id).split("_", 2)
-                    record.setdefault("latitude", float(lat))
-                    record.setdefault("longitude", float(lon))
-                except (TypeError, ValueError):
-                    pass
-            rows.append(record)
+            if record:
+                rows.append(record)
         return pd.DataFrame(rows)
     except Exception:
         return pd.DataFrame()
@@ -157,10 +154,12 @@ def normalise_batch(data: pd.DataFrame) -> pd.DataFrame:
     if data.empty:
         return data
     aliases = {"avg_speed": "avg_speed_kmh", "average_speed_kmh": "avg_speed_kmh", "speed_kmh": "avg_speed_kmh",
+               "average_delay_min": "avg_delay_min", "delay_min": "avg_delay_min",
                "vehicle_count": "observation_count",
                "lat": "latitude", "lon": "longitude", "lng": "longitude", "count": "observation_count"}
     data = data.rename(columns={k: v for k, v in aliases.items() if k in data and v not in data})
-    for col in ("avg_speed_kmh", "latitude", "longitude", "observation_count", "hour"):
+    for col in ("avg_speed_kmh", "avg_delay_min", "avg_congestion_ratio", "closed_road_events",
+                "latitude", "longitude", "observation_count", "hour"):
         if col in data:
             data[col] = pd.to_numeric(data[col], errors="coerce")
     if "segment_id" not in data:
@@ -169,6 +168,8 @@ def normalise_batch(data: pd.DataFrame) -> pd.DataFrame:
         data["segment_id"] = data["segment_id"].fillna(pd.Series(
             [f"segment_{i + 1}" for i in range(len(data))], index=data.index
         ))
+    if "road_name" not in data:
+        data["road_name"] = "Unknown road"
     if {"latitude", "longitude"}.issubset(data.columns):
         missing_coordinates = data.latitude.isna() | data.longitude.isna()
         for index in data.index[missing_coordinates]:
@@ -183,10 +184,10 @@ def normalise_batch(data: pd.DataFrame) -> pd.DataFrame:
     if "avg_speed_kmh" not in data:
         data["avg_speed_kmh"] = 0
     
-    speed = data["avg_speed_kmh"].where(data["avg_speed_kmh"] > 0)
-    data["estimated_delay_min_per_km"] = (
-        60 / speed - 60 / FREE_FLOW_SPEED_KMH
-    ).clip(lower=0).round(2)
+    if "avg_delay_min" not in data:
+        # Keep external batch sources usable if they only publish speed.
+        speed = data["avg_speed_kmh"].where(data["avg_speed_kmh"] > 0)
+        data["avg_delay_min"] = (60 / speed - 60 / 50).clip(lower=0).round(2)
     if "observation_count" not in data:
         data["observation_count"] = 0
     return data.dropna(subset=["avg_speed_kmh"])
@@ -205,6 +206,14 @@ def normalise_events(data: pd.DataFrame) -> pd.DataFrame:
     if "event_id" not in data:
         data["event_id"] = [f"event_{i + 1}" for i in range(len(data))]
     data["display_location"] = data.apply(event_location_label, axis=1)
+    if "road_name" not in data:
+        data["road_name"] = data["display_location"]
+    else:
+        road_names = data["road_name"].astype("string").str.strip()
+        unknown = road_names.isna() | road_names.eq("") | road_names.str.casefold().isin(
+            ["unknown", "unknown road", "unknown road segment"]
+        )
+        data.loc[unknown, "road_name"] = data.loc[unknown, "display_location"]
     if "event_type" not in data:
         data["event_type"] = "traffic event"
     if "severity" not in data:
@@ -349,16 +358,16 @@ speeds = pd.to_numeric(segments.get("avg_speed_kmh", pd.Series(dtype=float)), er
 avg_speed = float(speeds.mean()) if not speeds.empty else 0
 fresh_events = events
 heavy_count = int((speeds < 20).sum())
-delay_per_km = pd.to_numeric(segments.get("estimated_delay_min_per_km", pd.Series(dtype=float)), errors="coerce")
-avg_delay_per_km = float(delay_per_km.mean()) if delay_per_km.notna().any() else 0
+delays = pd.to_numeric(batch.get("avg_delay_min", pd.Series(dtype=float)), errors="coerce")
+avg_delay = float(delays.mean()) if delays.notna().any() else 0
 cols = st.columns(4)
 cols[0].metric("Average road speed", f"{avg_speed:.0f} km/h", "Across monitored segments")
 cols[1].metric("Events in window", len(fresh_events), f"Within selected period: {window.lower()}")
 cols[2].metric("Heavy congestion", heavy_count, "Road segments under 20 km/h")
-cols[3].metric("Estimated delay", f"{avg_delay_per_km:.2f} min/km", f"Compared with {FREE_FLOW_SPEED_KMH} km/h free flow")
+cols[3].metric("Average delay", f"{avg_delay:.2f} min", "From batch-layer observations")
 
 if using_batch_demo or using_event_demo:
-    st.info("Showing demonstration data for any source that is not configured or available. Set BATCH_API_URL / BATCH_DATA_PATH and SPEED_API_URL / REDIS_URL for live data.", icon="ℹ️")
+    st.info("Showing demonstration data for any source that is not configured or available. Batch data comes from BATCH_API_URL (default http://localhost:8000/api/traffic/aggregates) or BATCH_DATA_PATH; live events come from SPEED_API_URL or Redis.", icon="ℹ️")
 if not batch_window_applied and not batch.empty:
     st.info("The selected analysis window filters live events. Batch records have no timestamp field, so they cannot be time-filtered.")
 
@@ -373,7 +382,7 @@ with map_tab:
             map_data = map_data.copy()
             map_data["status"] = map_data.avg_speed_kmh.apply(severity)
             fig = px.scatter_map(map_data, lat="latitude", lon="longitude", color="status", size="observation_count",
-                                    hover_name="segment_id", hover_data={"avg_speed_kmh": ":.1f", "estimated_delay_min_per_km": ":.2f", "status": True},
+                                    hover_name="road_name", hover_data={"avg_speed_kmh": ":.1f", "avg_delay_min": ":.2f", "status": True},
                                     color_discrete_map={"Free flowing": "#17a673", "Moderate": "#f2a900", "Heavy": "#e44855"},
                                     zoom=12, center={"lat": CITY_CENTER[0], "lon": CITY_CENTER[1]}, height=510, size_max=20)
             fig.update_layout(mapbox_style="open-street-map", margin={"r": 0, "t": 0, "l": 0, "b": 0}, legend_title_text="Road status")
@@ -381,33 +390,33 @@ with map_tab:
         else:
             st.warning("Road coordinates are missing from the batch response. Include latitude and longitude for map plotting.")
     with right:
-        st.subheader("Segment overview")
-        display = segments[[c for c in ["segment_id", "avg_speed_kmh", "estimated_delay_min_per_km"] if c in segments]].copy()
+        st.subheader("Road overview")
+        display = batch[[c for c in ["road_name", "avg_speed_kmh", "avg_delay_min", "observation_count"] if c in batch]].copy()
         if not display.empty:
             display["Status"] = display.avg_speed_kmh.apply(severity)
-            display = display.rename(columns={"segment_id": "Segment", "avg_speed_kmh": "Speed (km/h)", "estimated_delay_min_per_km": "Estimated delay (min/km)"})
+            display = display.rename(columns={"road_name": "Road", "avg_speed_kmh": "Speed (km/h)", "avg_delay_min": "Average delay (min)", "observation_count": "Observations"})
             st.dataframe(display.sort_values("Speed (km/h)"), hide_index=True, width='stretch', height=430,
-                         column_config={"Speed (km/h)": st.column_config.NumberColumn(format="%.1f"), "Estimated delay (min/km)": st.column_config.NumberColumn(format="%.2f")})
-        st.caption(f"Status bands: free flowing ≥35 km/h · moderate 20–34 · heavy <20. Delay is estimated per km against {FREE_FLOW_SPEED_KMH} km/h.")
+                         column_config={"Speed (km/h)": st.column_config.NumberColumn(format="%.1f"), "Average delay (min)": st.column_config.NumberColumn(format="%.2f")})
+        st.caption("Status bands: free flowing ≥35 km/h · moderate 20–34 · heavy <20. Delay and observation counts come from the batch-layer aggregate.")
         if show_events and not fresh_events.empty:
             st.markdown("#### Events in selected window")
             for _, event in fresh_events.head(4).iterrows():
-                st.markdown(f"**{event.display_location}** · {str(event.get('severity','medium')).title()}\n\n{str(event.get('description', event.get('event_type','Traffic event')))}")
+                st.markdown(f"**{event.road_name}** · {str(event.get('severity','medium')).title()}\n\n{str(event.get('description', event.get('event_type','Traffic event')))}")
 
 with patterns_tab:
     st.subheader("Historical road-state patterns")
     st.caption("Batch processing aggregates observations by hour and geographic road segment.")
     if "hour" in batch.columns and batch.hour.notna().any():
-        chart = batch.groupby("hour", as_index=False).agg(speed=("avg_speed_kmh", "mean"), delay=("estimated_delay_min_per_km", "mean"))
+        chart = batch.groupby("hour", as_index=False).agg(speed=("avg_speed_kmh", "mean"), delay=("avg_delay_min", "mean"))
         chart = chart.sort_values("hour")
         fig = go.Figure()
         fig.add_trace(go.Scatter(x=chart.hour, y=chart.speed, mode="lines+markers", name="Average speed", line={"color": "#3478f6", "width": 3}))
         fig.update_layout(height=350, xaxis_title="Hour of day", yaxis_title="Average speed (km/h)", template="plotly_white", margin={"l": 5, "r": 5, "t": 20, "b": 5})
         st.plotly_chart(fig, width='stretch')
         st.info("The current batch response contains one or few hourly buckets. Return a full day of hourly aggregates to reveal commute patterns.")
-    if "estimated_delay_min_per_km" in batch:
-        fig = px.bar(batch.sort_values("estimated_delay_min_per_km", ascending=False), x="segment_id", y="estimated_delay_min_per_km", color="estimated_delay_min_per_km",
-                     color_continuous_scale=["#18a673", "#f2a900", "#e44855"], labels={"segment_id": "Segment", "estimated_delay_min_per_km": "Estimated delay (min/km)"})
+    if "avg_delay_min" in batch:
+        fig = px.bar(batch.sort_values("avg_delay_min", ascending=False), x="road_name", y="avg_delay_min", color="avg_delay_min",
+                     color_continuous_scale=["#18a673", "#f2a900", "#e44855"], labels={"road_name": "Road", "avg_delay_min": "Average delay (min)"})
         fig.update_layout(height=360, template="plotly_white", xaxis_tickangle=-30, coloraxis_showscale=False, margin={"l": 5, "r": 5, "t": 20, "b": 70})
         st.plotly_chart(fig, width='stretch')
 
@@ -419,10 +428,10 @@ with incidents_tab:
     else:
         if "occurred_at" in events:
             events = events.sort_values("occurred_at", ascending=False, na_position="last")
-        selected = [c for c in ["occurred_at", "display_location", "event_type", "severity", "description", "latitude", "longitude"] if c in events]
+        selected = [c for c in ["occurred_at", "road_name", "display_location", "event_type", "severity", "description", "latitude", "longitude"] if c in events]
         st.dataframe(events[selected], hide_index=True, width='stretch',
                      column_config={"occurred_at": st.column_config.DatetimeColumn("Time", format="D MMM, HH:mm"),
-                                    "display_location": "Segment / location", "event_type": "Event", "severity": "Severity", "description": "Details"})
+                                    "road_name": "Road", "display_location": "Segment / location", "event_type": "Event", "severity": "Severity", "description": "Details"})
         if {"latitude", "longitude"}.issubset(events.columns):
             evmap = events.dropna(subset=["latitude", "longitude"]).copy()
             if not evmap.empty:

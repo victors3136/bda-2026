@@ -34,21 +34,24 @@ flowchart LR
 python -m venv .venv
 source .venv/bin/activate         # Windows: .venv\Scripts\Activate.ps1
 pip install -r requirements.txt
-streamlit run app.py              # opens http://localhost:8501
+streamlit run app.py
 ```
 
-## Configuration
+Batch aggregates are loaded from the batch-layer serving API at `http://localhost:8000/api/traffic/aggregates` by default. If that API is unavailable, the dashboard can read the batch layer's Parquet fallback when `BATCH_DATA_PATH` is set; it uses demonstration data if neither source is available. Batch data is cached for 45 seconds, and recent speed-layer events for 10 seconds. Use **Refresh data** in the sidebar to clear both caches.
 
-Set as environment variables before starting Streamlit:
+## Connect the serving layer
 
-| Variable | Default | Meaning |
-|---|---|---|
-| `BATCH_API_URL` | none | Batch serving API, e.g. `http://localhost:8000/api/traffic/aggregates` |
-| `BATCH_DATA_PATH` | none | CSV or Parquet file with aggregates, used if no batch API is set |
-| `SPEED_API_URL` | none | Optional HTTP API for recent events |
-| `REDIS_URL` | none | Redis URL; overrides host/port |
-| `REDIS_HOST`, `REDIS_PORT`, `REDIS_DB` | `localhost`, `6379`, `0` | Redis of the speed layer |
-| `REDIS_EVENTS_KEY` | `traffic:events:recent` | Redis list with recent events |
+Configure the data sources before starting Streamlit:
+
+| Variable | Purpose | Expected response |
+| --- | --- | --- |
+| `BATCH_API_URL` | Batch-layer Delta Lake serving API (defaults to `http://localhost:8000/api/traffic/aggregates`) | Batch API response containing a `data` list; accepts optional API query parameters such as `hour` and `road_name` |
+| `BATCH_DATA_PATH` | Optional local CSV/Parquet fallback produced by `batch-layer/dataProces.py` (used if the API is unavailable) | One row per segment and hour |
+| `SPEED_API_URL` | HTTP endpoint for the recent-event serving API | JSON list or object with a `data`, `results`, or `events` list |
+| `REDIS_URL` | Optional Redis connection URL; takes precedence over host/port | Used for recent speed-layer events |
+| `REDIS_HOST` / `REDIS_PORT` | Redis connection settings, matching speed-layer defaults (`localhost:6379`) | Used when `REDIS_URL` is unset |
+| `REDIS_DB` | Optional Redis database number (default `0`) | Same Redis instance used by the speed layer |
+| `REDIS_EVENTS_KEY` | Redis list key override | JSON event records |
 
 Example:
 
@@ -57,27 +60,27 @@ export BATCH_API_URL=http://localhost:8000/api/traffic/aggregates   # PowerShell
 streamlit run app.py
 ```
 
-## Data format
+The batch dashboard reads aggregates from the batch-layer API (`GET /api/traffic/aggregates`) and uses its `avg_speed_kmh`, `avg_delay_min`, `avg_congestion_ratio`, `observation_count`, `closed_road_events`, `segment_id`, `road_name`, `latitude`, `longitude`, and `hour` fields. If configured, `BATCH_DATA_PATH` is the batch processor's `aggregates_fallback.parquet`. Speed-layer Redis is used only for the separate recent-event feed; batch aggregates are never read from Redis.
 
-From Redis (written by the [speed layer](../speed-layer/README.md#data-format)):
+### Batch record fields
 
-| Key | Used for |
-|---|---|
-| `traffic:segments:updated` + `traffic:segment:{segment_id}` | Live map: `average_speed_kmh`, `vehicle_count` |
-| `traffic:events:recent` | Incident feed: `event_id`, `event_type`, `severity`, `occurred_at`, `latitude`, `longitude`, `description` |
+The batch-layer API and Parquet output provide `segment_id`, `road_name`, `avg_speed_kmh`, `avg_delay_min`, `avg_congestion_ratio`, `observation_count`, `closed_road_events`, `latitude`, `longitude`, and `hour` (0–23). The dashboard uses the batch processor's observed average delay; it derives an estimate from speed only when an alternate batch source omits `avg_delay_min`.
 
-From the [batch layer](../batch-layer/README.md#data-format): `segment_id`,
-`avg_speed_kmh`, `observation_count`, `latitude`, `longitude` and `hour` (0–23). Common
-aliases (`speed_kmh`, `lat`, `lon`, `lng`, `timestamp`, …) are also accepted.
+The batch processor derives delay from actual and free-flow travel times using each observation's road-segment length and free-flow speed.
 
-Delay is estimated per kilometre from the average speed, with 50 km/h as free flow:
-`max(0, 60 / speed_kmh - 60 / 50)` minutes.
+### Event record fields
 
-## Notes
+The speed-layer Redis writer stores `event_id`, `event_type`, `severity`, `occurred_at` (ISO 8601), `latitude`, `longitude`, and `description` as JSON strings in `traffic:events:recent`; newest events are at the head of the list. The frontend identifies events by `segment_id` when available, otherwise by their coordinates or event ID. Common aliases `type`, `timestamp`, `time`, `lat`, `lon`, and `lng` are also accepted for optional API sources.
 
-- The route planner uses sample journeys. Connect a routing service in `app.py` to
-  replace them.
-- The **Analysis window** filters events by `occurred_at` and batch rows by their first
-  timestamp field. Data only goes back as far as each source keeps it (3 hours for
-  recent events).
-- The dashboard only reads data; it never connects to Kafka.
+### Route recommendations
+
+The route planner currently illustrates the intended city-planner experience with sample journeys. Connect a routing/recommendation endpoint in `app.py` to replace the demonstration route payload with routes generated by the real-time processing service. Keep that service responsible for routing and simulation; the Streamlit app is a read-only serving client.
+
+## Dashboard sections
+
+- **Live traffic map:** batch segment speed, average delay, and observation count, color-coded as free flowing (≥35 km/h), moderate (20–34 km/h), or heavy (<20 km/h).
+- **Route planner:** sample journey time, distance, and traffic level.
+- **Historical patterns:** hourly speed and per-segment average delay from batch aggregates.
+- **Incident feed:** recent correlated traffic events, with optional event map.
+
+The **Analysis window** filters events by `occurred_at` and batch aggregates by their first available timestamp field (`window_end`, `updated_at`, `timestamp`, `observed_at`, `event_time`, `datetime`, or `date`). If a batch source has no timestamp, the dashboard reports that it could not time-filter those rows. Results are limited to the data retained by the source: for example, the speed layer keeps recent events for up to three hours. Area selection uses coordinates; event visibility and manual refresh are also available in the sidebar.
